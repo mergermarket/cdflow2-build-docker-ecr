@@ -135,6 +135,30 @@ limitation: It is only possible to pass src files, env is not available for cdfl
         - "id=ssh,src=/root/.ssh/id_rsa.pub"
 ```
 
+## Building behind a TLS-intercepting proxy (custom CA)
+
+If cdflow2 has been given a CA bundle (`CDFLOW2_CA_CERT` or, on macOS, `CDFLOW2_CA_CERT_FROM_KEYCHAIN=true`) it is placed
+at `/etc/cdflow2/ca.pem` in this container. When that file exists this plugin:
+
+* **buildx**: if no `/etc/buildkit/buildkitd.toml` is mounted, generates a buildkitd config that trusts the CA for the
+  registry being pushed to, Docker Hub and the registry of every `FROM` image in the Dockerfile, so that pulling base
+  images and pushing work. (buildkit runs in its own container with its own trust store.) A `/etc/buildkit/buildkitd.toml`
+  mounted from the host always takes precedence and is used as is.
+* **buildx and classic build**: passes the CA to the build as a secret with id `cdflow2-ca`, equivalent to
+  `secrets: ["id=cdflow2-ca,src=/etc/cdflow2/ca.pem"]`. A secret you define yourself with that id is left alone.
+
+`RUN` steps run in containers built from your image so they don't trust the CA by default. To make a step (e.g.
+`pip install`) trust it, opt in from the Dockerfile. The mount is optional, so the same Dockerfile works unchanged where no
+CA is configured (e.g. in CI):
+
+```Dockerfile
+RUN --mount=type=secret,id=cdflow2-ca \
+    if [ -f /run/secrets/cdflow2-ca ]; then export PIP_CERT=/run/secrets/cdflow2-ca; fi && \
+    pip install --no-cache-dir -r requirements.txt
+```
+
+Other tools use other variables, e.g. `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`.
+
 ## Config container support
 
 Config containers that supports this build plugin are:
