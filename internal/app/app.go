@@ -21,6 +21,18 @@ import (
 const (
 	cdflowDockerAuthPrefix = "CDFLOW2_DOCKER_AUTH_"
 	configErrorOnFindings  = "errorOnFindings"
+
+	// caCertSecretID is the id of the build secret that exposes the CA bundle injected by cdflow2 (when configured) to
+	// RUN steps, so that Dockerfiles can opt in with `RUN --mount=type=secret,id=cdflow2-ca ...`.
+	caCertSecretID = "cdflow2-ca"
+)
+
+// These are variables so that tests can point them at temporary files.
+var (
+	// buildkitConfigPath is an optional user supplied buildkitd config, mounted by cdflow2 from the host.
+	buildkitConfigPath = "/etc/buildkit/buildkitd.toml"
+	// caCertPath is where cdflow2 places the CA bundle (CDFLOW2_CA_CERT / CDFLOW2_CA_CERT_FROM_KEYCHAIN) in containers.
+	caCertPath = "/etc/cdflow2/ca.pem"
 )
 
 type config struct {
@@ -75,7 +87,7 @@ func Run(ecrClient ecriface.ECRAPI, runner CommandRunner, params map[string]inte
 
 func build(config *config, image string, runner CommandRunner) {
 	buildArgs := []string{"build", "-f", config.dockerfile, "-t", image}
-	for _, secret := range config.secrets {
+	for _, secret := range secretsWithCACert(config.secrets) {
 		buildArgs = append(buildArgs, "--secret", secret)
 	}
 	buildArgs = append(buildArgs, config.context)
@@ -98,7 +110,8 @@ func buildWithBuildx(config *config, image string, runner CommandRunner) error {
 	fmt.Fprintf(os.Stderr, "$ docker %s\n\n", strings.Join(qemuInstallArgs, " "))
 	runner.Run("docker", qemuInstallArgs...)
 
-	builderCreateArgs := createBuilderCommand()
+	builderCreateArgs, cleanup := createBuilderCommand(config, image)
+	defer cleanup()
 
 	fmt.Fprintf(os.Stderr, "$ docker %s\n\n", strings.Join(builderCreateArgs, " "))
 	runner.Run("docker", builderCreateArgs...)
@@ -121,7 +134,7 @@ func buildWithBuildx(config *config, image string, runner CommandRunner) error {
 	if config.cacheTo != "" {
 		buildArgs = append(buildArgs, "--cache-to", config.cacheTo)
 	}
-	for _, secret := range config.secrets {
+	for _, secret := range secretsWithCACert(config.secrets) {
 		buildArgs = append(buildArgs, "--secret", secret)
 	}
 
@@ -139,13 +152,91 @@ func buildWithBuildx(config *config, image string, runner CommandRunner) error {
 	return nil
 }
 
-func createBuilderCommand() []string {
-	command := []string{"buildx", "create", "--bootstrap", "--use", "--name", "container", "--driver", "docker-container"}
-	fi, err := os.Stat("/etc/buildkit/buildkitd.toml")
-	if err == nil && !fi.Mode().IsDir() {
-		command = append(command, "--buildkitd-config", "/etc/buildkit/buildkitd.toml")
+// secretsWithCACert adds a build secret exposing the CA bundle injected by cdflow2 (if any), unless the user already
+// defined a secret with the same id.
+func secretsWithCACert(secrets []string) []string {
+	if !fileExists(caCertPath) {
+		return secrets
 	}
-	return command
+	for _, secret := range secrets {
+		if strings.HasPrefix(secret, "id="+caCertSecretID+",") || secret == "id="+caCertSecretID {
+			return secrets
+		}
+	}
+	return append(append([]string{}, secrets...), "id="+caCertSecretID+",src="+caCertPath)
+}
+
+// createBuilderCommand returns the arguments to create the buildx builder, and a function to clean up any temporary
+// files. A user supplied buildkitd config always takes precedence. Otherwise, if cdflow2 injected a CA bundle, a
+// buildkitd config is generated so that buildkit (which runs in its own container with its own trust store) trusts it
+// for the registries used by the build.
+func createBuilderCommand(config *config, image string) ([]string, func()) {
+	command := []string{"buildx", "create", "--bootstrap", "--use", "--name", "container", "--driver", "docker-container"}
+	noop := func() {}
+
+	if fileExists(buildkitConfigPath) {
+		return append(command, "--buildkitd-config", buildkitConfigPath), noop
+	}
+
+	if !fileExists(caCertPath) {
+		return command, noop
+	}
+
+	file, err := os.CreateTemp("", "buildkitd-*.toml")
+	if err != nil {
+		log.Printf("unable to create buildkitd config for CA bundle: %v", err)
+		return command, noop
+	}
+	cleanup := func() { os.Remove(file.Name()) }
+	if _, err := file.WriteString(generateBuildkitConfig(registriesForBuild(config, image))); err != nil {
+		log.Printf("unable to write buildkitd config for CA bundle: %v", err)
+		file.Close()
+		cleanup()
+		return command, noop
+	}
+	if err := file.Close(); err != nil {
+		log.Printf("unable to write buildkitd config for CA bundle: %v", err)
+		cleanup()
+		return command, noop
+	}
+
+	return append(command, "--buildkitd-config", file.Name()), cleanup
+}
+
+func generateBuildkitConfig(registries []string) string {
+	var builder strings.Builder
+	for _, registry := range registries {
+		fmt.Fprintf(&builder, "[registry.%q]\n  ca = [%q]\n\n", registry, caCertPath)
+	}
+	return builder.String()
+}
+
+// registriesForBuild returns the registries that buildkit talks to: the one we push to and those of any FROM images.
+func registriesForBuild(config *config, image string) []string {
+	var registries []string
+	seen := map[string]bool{}
+	add := func(registry string) {
+		if registry != "" && !seen[registry] {
+			seen[registry] = true
+			registries = append(registries, registry)
+		}
+	}
+
+	if named, err := reference.ParseNormalizedNamed(image); err == nil {
+		add(reference.Domain(named))
+	}
+	add(registry.IndexName)
+	for _, from := range dockerfileFromImages(config) {
+		if named, err := reference.ParseNormalizedNamed(from); err == nil {
+			add(reference.Domain(named))
+		}
+	}
+	return registries
+}
+
+func fileExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
 }
 
 func checkBuildxConfig(config *config) error {
@@ -295,6 +386,38 @@ func attemptToLoginToRegistriesInDockerFile(runner CommandRunner, config *config
 			}
 		}
 	}
+}
+
+// dockerfileFromImages returns the image references of the FROM lines in the Dockerfile.
+func dockerfileFromImages(config *config) []string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil
+	}
+	dockerfile, err := os.Open(cwd + "/" + config.dockerfile)
+	if err != nil {
+		return nil
+	}
+	defer dockerfile.Close()
+
+	var images []string
+	scanner := bufio.NewScanner(dockerfile)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 2 || !strings.EqualFold(fields[0], "FROM") {
+			continue
+		}
+		for _, field := range fields[1:] {
+			if strings.HasPrefix(field, "--") {
+				continue // flags such as --platform=...
+			}
+			if field != api.NoBaseImageSpecifier {
+				images = append(images, field)
+			}
+			break
+		}
+	}
+	return images
 }
 
 func getRegistryAuth(image string) (username, password, imageRegistry string) {
