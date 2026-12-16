@@ -1,20 +1,17 @@
 package app
 
 import (
-	"bufio"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/service/ecr"
 	"github.com/aws/aws-sdk-go/service/ecr/ecriface"
 	"github.com/docker/distribution/reference"
-	"github.com/docker/docker/api"
 	"github.com/docker/docker/registry"
 )
 
@@ -357,7 +354,6 @@ func getCredentials(ecrClient ecriface.ECRAPI) (string, string) {
 }
 
 func attemptToLoginToRegistriesInDockerFile(runner CommandRunner, config *config) {
-	dockerfileFromLinePattern := regexp.MustCompile(`(?i)^[\s]*FROM[ \f\r\t\v]+(?P<image>[^ \f\r\t\v\n#]+)`)
 	cwd, err := os.Getwd()
 	if err != nil {
 		log.Fatal(err)
@@ -368,27 +364,32 @@ func attemptToLoginToRegistriesInDockerFile(runner CommandRunner, config *config
 		return
 	}
 	defer dockerfile.Close()
-	scanner := bufio.NewScanner(dockerfile)
-	for scanner.Scan() {
-		line := scanner.Text()
 
-		matches := dockerfileFromLinePattern.FindStringSubmatch(line)
-		if matches != nil && matches[1] != api.NoBaseImageSpecifier {
-			username, password, imageRegistry := getRegistryAuth(matches[1])
+	seen := map[string]bool{}
+	for _, image := range parseFromImages(dockerfile) {
+		if image.Err != nil {
+			fmt.Fprintf(os.Stderr, "- Unable to expand the variables in 'FROM %s': %v.\n", image.Ref, image.Err)
+			fmt.Fprintf(os.Stderr, "Using it as written to work out which registry it is from.\n\n")
+		}
 
-			if len(username) > 0 && len(password) > 0 {
-				fmt.Fprintf(os.Stderr, "- Found credentials for registry %s. Attempting to login...\n\n", imageRegistry)
-				runner.RunWithInput(password, "docker", "login", "-u", username, "--password-stdin", imageRegistry)
-			} else {
-				fmt.Fprintf(os.Stderr, "- Auth credentials not found for registry '%s'.\n", imageRegistry)
-				fmt.Fprintf(os.Stderr, "Access to this registry will be without auth.\n")
-				fmt.Fprintf(os.Stderr, "Set the appropriate environment variables if auth is required.\n\n")
-			}
+		username, password, imageRegistry := getRegistryAuth(image.Ref)
+		if seen[imageRegistry] {
+			continue
+		}
+		seen[imageRegistry] = true
+
+		if len(username) > 0 && len(password) > 0 {
+			fmt.Fprintf(os.Stderr, "- Found credentials for registry %s. Attempting to login...\n\n", imageRegistry)
+			runner.RunWithInput(password, "docker", "login", "-u", username, "--password-stdin", imageRegistry)
+		} else {
+			fmt.Fprintf(os.Stderr, "- Auth credentials not found for registry '%s'.\n", imageRegistry)
+			fmt.Fprintf(os.Stderr, "Access to this registry will be without auth.\n")
+			fmt.Fprintf(os.Stderr, "Set the appropriate environment variables if auth is required.\n\n")
 		}
 	}
 }
 
-// dockerfileFromImages returns the image references of the FROM lines in the Dockerfile.
+// dockerfileFromImages returns the image references of the FROM lines in the Dockerfile, with ARG variables expanded.
 func dockerfileFromImages(config *config) []string {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -401,21 +402,8 @@ func dockerfileFromImages(config *config) []string {
 	defer dockerfile.Close()
 
 	var images []string
-	scanner := bufio.NewScanner(dockerfile)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) < 2 || !strings.EqualFold(fields[0], "FROM") {
-			continue
-		}
-		for _, field := range fields[1:] {
-			if strings.HasPrefix(field, "--") {
-				continue // flags such as --platform=...
-			}
-			if field != api.NoBaseImageSpecifier {
-				images = append(images, field)
-			}
-			break
-		}
+	for _, image := range parseFromImages(dockerfile) {
+		images = append(images, image.Ref)
 	}
 	return images
 }
@@ -453,8 +441,8 @@ func getRegistryCredentials(image string) (username, password, imageRegistry str
 
 func getRegistryCredentialsLegacy(image string) (username, password, imageRegistry string) {
 	imageRegistry = registry.IndexHostname
-	if strings.Count(image, "/") > 1 {
-		imageRegistry = strings.Split(image, "/")[0]
+	if first, _, hasPath := strings.Cut(image, "/"); strings.Count(image, "/") > 1 || (hasPath && looksLikeRegistryHost(first)) {
+		imageRegistry = first
 	}
 
 	registryEnv := strings.ToUpper(
@@ -466,4 +454,10 @@ func getRegistryCredentialsLegacy(image string) (username, password, imageRegist
 	)
 
 	return os.Getenv(cdflowDockerAuthPrefix + registryEnv + "_USERNAME"), os.Getenv(cdflowDockerAuthPrefix + registryEnv + "_PASSWORD"), imageRegistry
+}
+
+// looksLikeRegistryHost reports whether the first part of an image reference is a registry host rather than a Docker
+// Hub user or organisation. This is the rule Docker itself uses: it contains a "." or a ":", or is "localhost".
+func looksLikeRegistryHost(first string) bool {
+	return strings.ContainsAny(first, ".:") || first == "localhost"
 }

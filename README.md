@@ -135,6 +135,40 @@ limitation: It is only possible to pass src files, env is not available for cdfl
         - "id=ssh,src=/root/.ssh/id_rsa.pub"
 ```
 
+## Base images from a registry that needs a login
+
+Before building, the plugin looks at each `FROM` in the Dockerfile and, if it finds credentials for that image's
+registry in its environment, runs `docker login` for it (once per registry). The variables are named
+`CDFLOW2_DOCKER_AUTH_<REGISTRY>_USERNAME` and `CDFLOW2_DOCKER_AUTH_<REGISTRY>_PASSWORD`, where `<REGISTRY>` is the
+registry host in upper case with `.`, `-` and `:` replaced by `_` (Docker Hub is `INDEX_DOCKER_IO`).
+
+The plugin runs in its own container and does not see a `docker login` made on the host, and only gets the host
+environment variables listed under `env_vars` for the build:
+
+```yaml
+builds:
+  docker:
+    image: mergermarket/cdflow2-build-docker-ecr
+    env_vars:
+      - CDFLOW2_DOCKER_AUTH_REGISTRY_OS_WIZ_IO_USERNAME
+      - CDFLOW2_DOCKER_AUTH_REGISTRY_OS_WIZ_IO_PASSWORD
+```
+
+```Dockerfile
+FROM registry.os.wiz.io/node:26.14.0-r0@sha256:...
+```
+
+`ARG`s declared before the first `FROM` are expanded when working out the registry, using their default values (the
+plugin does not pass `--build-arg`), so this works too:
+
+```Dockerfile
+ARG NODE_VERSION=26.14.0
+FROM registry.os.wiz.io/node:${NODE_VERSION}-r0@sha256:...
+```
+
+`$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `${VAR:+alt}` and `${VAR+alt}` are supported. If a variable has
+no default, the plugin says so and uses the `FROM` line as written to find the registry.
+
 ## Building behind a TLS-intercepting proxy (custom CA)
 
 If cdflow2 has been given a CA bundle (`CDFLOW2_CA_CERT` or, on macOS, `CDFLOW2_CA_CERT_FROM_KEYCHAIN=true`) it is placed
